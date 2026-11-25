@@ -176,8 +176,19 @@ class Model(nn.Module):
             grads['blocks'][i] = adjusted
 
             if aux.get('encoder') is not None:
-                validation.array_match(aux['encoder'], grads['encoder']['embed']['weight'], 'encoder gradient')
-                grads['encoder']['embed']['weight'] += aux['encoder']
+                weight = grads['encoder']['embed']['weight']
+
+                if aux.get('encoder_rows') is None:
+                    validation.array_match(aux['encoder'], weight, 'encoder gradient')
+                    grads['encoder']['embed']['weight'] = weight + aux['encoder']
+
+                else:
+                    # sparse form: aux['encoder'][i] is the gradient of embedding row aux['encoder_rows'][i]
+                    rows = aux['encoder_rows']
+                    validation.array_shape(rows, (rows.shape[0], ), mx.int32, 'encoder gradient rows')
+                    validation.array_shape(aux['encoder'], (rows.shape[0], weight.shape[1]), weight.dtype, 'encoder gradient')
+
+                    grads['encoder']['embed']['weight'] = weight.at[rows].add(aux['encoder'])
 
             block.commit(states[i], traces)
 

@@ -73,7 +73,7 @@ AUX = {'vocab': 257}
 
 @pytest.mark.parametrize(('blocktype', 'expected'), [
     (Block, ((), ())),
-    (TMT0Block, (('states', ), ('decaytrace', 'embedtrace'))),
+    (TMT0Block, (('states', ), ('decaytrace', 'embedtrace', 'traceids', 'tracetime'))),
     (MatrixCache, (('matrix', 'cache'), ('history', ))),
 ], ids = ['base', 'tmt0', 'matrixcache'])
 def test_block_fields(blocktype, expected):
@@ -103,7 +103,9 @@ def test_block_lazy_validation(operation):
                 block.restore({
                     'states': mx.zeros((2, )),
                     'decaytrace': mx.zeros_like(block.decaytrace),
-                    'embedtrace': mx.zeros_like(block.embedtrace)
+                    'embedtrace': mx.zeros_like(block.embedtrace),
+                    'traceids': mx.zeros_like(block.traceids),
+                    'tracetime': mx.zeros_like(block.tracetime)
                 })
 
     with pytest.raises(ValidationError, match = 'non-matching shape and/or dtype'): check()
@@ -174,7 +176,10 @@ def test_block_step_reset(block, model_init, model_snapshot):
     # train
 
     model.train_step((65, 66, False))
-    if block == 'tmt0': assert mx.sum(model.blocks[0].embedtrace[65]).item() > 0.0
+    if block == 'tmt0':
+        layer = model.blocks[0]
+        row = layer.traceids.tolist().index(65)
+        assert mx.sum(layer.embedtrace[row]).item() > 0.0
 
     fields = {name for layer in model.blocks for name in layer.statefields}
     saved = model.snapshot()
@@ -434,3 +439,93 @@ def test_block_init_step_pure(model_init, model_snapshot):
     candidate.step(mx.array(65))
 
     assert model_snapshot(candidate) == before
+
+# sparse TMT-v0 embedding trace
+
+def tmt0_trace_steps(block: TMT0Block, tokens: list[int]) -> list[tuple[mx.array, mx.array, mx.array, mx.array]]:
+    '''Run grads() for each token. Return the dense previous trace, dense encoder gradient, decay, and probe gradient of each step.'''
+    vocab, dim = block.aux['vocab'], block.config['dim']
+    probegrad = mx.linspace(0.5, 1.5, dim)
+    results = []
+
+    for token in tokens:
+        byte = mx.array(token)
+        _, states, aux = block({'enc': mx.ones((dim, )), 'x': mx.zeros((dim, ))}, block.probe())
+
+        previous = mx.zeros((vocab, dim)).at[block.traceids].add(block.embedtrace)
+        _, traces, encoder = block.grads((byte, states, aux), {}, probegrad)
+
+        dense_encoder = mx.zeros((vocab, dim)).at[encoder['encoder_rows']].add(encoder['encoder'])
+        results.append((previous, dense_encoder, aux['decay'], probegrad))
+
+        block.commit(states, traces)
+
+    return results
+
+def test_tmt0_sparse_trace_matches_dense():
+    block = TMT0Block(BLOCK_OVERRIDES, {'vocab': 300})
+    assert block.embedtrace.shape == (300, 4)
+
+    tokens = [5, 0, 5, 299, 0, 7, 5]
+    expected = mx.zeros((300, 4))
+
+    for token, (previous, encoder, decay, probegrad) in zip(tokens, tmt0_trace_steps(block, tokens)):
+        assert mx.allclose(previous, expected).item()
+        assert mx.allclose(encoder, probegrad * (expected * decay)).item()
+
+        expected = expected * decay + (mx.arange(300) == token)[:, None]
+
+    final = mx.zeros((300, 4)).at[block.traceids].add(block.embedtrace)
+    assert mx.allclose(final, expected).item()
+
+def test_tmt0_sparse_trace_replaces_least_recent_row(monkeypatch):
+    import tmt.model.blocks as blocks
+    monkeypatch.setattr(blocks, 'TRACE_ROWS', 3)
+
+    block = TMT0Block(BLOCK_OVERRIDES, {'vocab': 300})
+    assert block.embedtrace.shape == (3, 4)
+
+    *_, (_, encoder, _, _) = tmt0_trace_steps(block, [5, 6, 7, 5, 8])
+
+    # the step that replaces the row of 6 still sends the encoder gradient of its old trace to token 6
+    assert mx.all(encoder[6] != 0).item()
+    assert mx.all(encoder[8] == 0).item()
+
+    # 6 was the least recently updated token when 8 arrived, so its row now holds 8
+    assert sorted(block.traceids.tolist()) == [5, 7, 8]
+    row = block.traceids.tolist().index(8)
+    assert mx.allclose(block.embedtrace[row], mx.ones((4, ))).item()
+
+def test_tmt0_sparse_encoder_gradient_matches_dense(model_settings, monkeypatch):
+    from tmt.runtime.checkpoint import preserve_seed, seed
+
+    class DenseEncoderTMT0(TMT0Block):
+        def grads(self, output: FwdOutput, grads: GradTree, probegrad: mx.array) -> BwdOutput:
+            grads, traces, aux = super().grads(output, grads, probegrad)
+            dense = mx.zeros((self.aux['vocab'], self.config['dim'])).at[aux.pop('encoder_rows')].add(aux['encoder'])
+
+            return grads, traces, {'encoder': dense}
+
+    def run(block: str) -> dict[str, Any]:
+        with preserve_seed():
+            seed(11)
+            model = Model({**model_settings, 'block': block, 'layers': 2}, [(65, 66), (257, 67)])
+
+        for current, target in [(65, 258), (258, 65), (66, 66), (66, 256)]: model.train_step((current, target, False))
+        return {name: value.tolist() for name, value in util.tree_flatten(model.trainable_parameters())}
+
+    monkeypatch.setitem(BLOCKS, 'densetmt0', DenseEncoderTMT0)
+    assert run('tmt0') == run('densetmt0')
+
+def test_tmt0_compiled_traces_match_uncompiled(monkeypatch):
+    import tmt.model.blocks as blocks
+    monkeypatch.setattr(blocks, 'TRACE_ROWS', 3)
+
+    def run(compiled: bool):
+        monkeypatch.setattr(blocks, 'COMPILE_TRACES', compiled)
+        block = TMT0Block(BLOCK_OVERRIDES, {'vocab': 300})
+
+        results = tmt0_trace_steps(block, [5, 6, 7, 5, 8, 6])
+        return [value.tolist() for step in results for value in step[:2]], [getattr(block, name).tolist() for name in block.fields()]
+
+    assert run(True) == run(False)

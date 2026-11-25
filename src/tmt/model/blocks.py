@@ -130,6 +130,44 @@ class Loss:
 
 # implementations
 
+# Rows of the sparse TMT-v0 embedding trace in each block. Byte mode (257 tokens) keeps every token, so it is exact.
+# With a larger vocabulary, a replaced row was last updated at least TRACE_ROWS - 1 steps earlier. Its values are
+# then at most d ** (TRACE_ROWS - 1) / (1 - d) for the largest decay d. With spread 32, d = 2 ** (-1 / 32) and this
+# bound is approximately 1e-8.
+TRACE_ROWS = 1024
+
+# Compile the TMT-v0 trace update into a few fused kernels. Set to False to run it op by op.
+COMPILE_TRACES = True
+
+def tmt0_traces(
+        embedtrace: mx.array, traceids: mx.array, tracetime: mx.array, decaytrace: mx.array, states: mx.array,
+        decay: mx.array, token: mx.array, probegrad: mx.array
+    ) -> tuple[mx.array, ...]:
+    # Find the row of the current token. If it has none, replace the least recently updated row.
+    rows = mx.arange(embedtrace.shape[0])
+    match = (traceids == token).astype(mx.int32)
+
+    found = mx.max(match) > 0
+    slot = mx.where(found, mx.argmax(match), mx.argmin(tracetime))
+    chosen = rows == slot
+
+    decay_embedtrace = embedtrace * decay
+
+    current = mx.where(found, decay_embedtrace, 0.0) + 1.0
+    new_embedtrace = mx.where(chosen[:, None], current, decay_embedtrace)
+
+    new_traceids = mx.where(chosen, token, traceids)
+    new_tracetime = mx.where(chosen, mx.max(tracetime) + 1, tracetime)
+
+    new_decaytrace = (decay * decaytrace) + (decay * (1.0 - decay) * states)
+
+    return (
+        new_embedtrace, new_traceids, new_tracetime, new_decaytrace,
+        probegrad * decay_embedtrace, probegrad * new_decaytrace
+    )
+
+tmt0_traces_compiled = mx.compile(tmt0_traces)
+
 class TMT0Block(Block):
     def __init__(self, config: Config, aux: Config) -> None:
         super().__init__(config, aux)
@@ -142,7 +180,15 @@ class TMT0Block(Block):
         # states and traces
         self.states = mx.zeros((config['dim'],))
         self.decaytrace = mx.zeros((config['dim'],))
-        self.embedtrace = mx.zeros((aux['vocab'], config['dim']))
+
+        # The embedding trace is sparse: only tokens seen recently have nonzero rows.
+        # Row i of embedtrace holds the trace of token traceids[i]. Tokens without a row have a zero trace.
+        # tracetime[i] is the step of the last update for row i (0 = never), used to replace the least recent row.
+        rows = min(aux['vocab'], TRACE_ROWS)
+
+        self.embedtrace = mx.zeros((rows, config['dim']))
+        self.traceids = mx.zeros((rows,), dtype = mx.int32)
+        self.tracetime = mx.zeros((rows,), dtype = mx.int32)
 
         self.freezeall()
 
@@ -155,7 +201,7 @@ class TMT0Block(Block):
     def statefields(self) -> FieldNames: return ('states', )
 
     @property
-    def tracefields(self) -> FieldNames: return ('decaytrace', 'embedtrace')
+    def tracefields(self) -> FieldNames: return ('decaytrace', 'embedtrace', 'traceids', 'tracetime')
 
     def probe(self) -> mx.array: return mx.zeros_like(self.states)
 
@@ -169,16 +215,18 @@ class TMT0Block(Block):
         return pred, {'states': state}, {'decay': decay}
 
     def grads(self, output: FwdOutput, grads: GradTree, probegrad: mx.array) -> BwdOutput:
-        decay = output[2]['decay']
+        update = tmt0_traces_compiled if COMPILE_TRACES else tmt0_traces
+        embedtrace, traceids, tracetime, decaytrace, encoder, decaygrad = update(
+            self.embedtrace, self.traceids, self.tracetime, self.decaytrace, self.states,
+            output[2]['decay'], output[0].astype(mx.int32), probegrad
+        )
 
-        c_range = (mx.arange(self.aux['vocab']) == output[0])[:, None].astype(mx.float32)
-        decay_embedtrace = self.embedtrace * decay
-
-        embedtrace = decay_embedtrace + c_range
-        decaytrace = (decay * self.decaytrace) + (decay * (1.0 - decay) * self.states)
-
-        grads['decay'] = probegrad * decaytrace
-        return grads, {'decaytrace': decaytrace, 'embedtrace': embedtrace}, {'encoder': probegrad * decay_embedtrace}
+        grads['decay'] = decaygrad
+        return grads, {
+            'decaytrace': decaytrace, 'embedtrace': embedtrace, 'traceids': traceids, 'tracetime': tracetime
+        }, {
+            'encoder': encoder, 'encoder_rows': self.traceids
+        }
 
 class CEOnlyLoss(Loss):
     def __init__(self, config: Config, aux: Config): super().__init__(config, aux)
